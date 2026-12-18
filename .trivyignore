@@ -1,0 +1,10 @@
+# docker-compose v5.8.1 (latest release, 2026-12-18) is built with Go 1.27.4 and
+# golang.org/x/net v0.60.0. Nothing to upgrade to yet. Each entry expires, so
+# the scan fails again if upstream still hasn't shipped a fixed build.
+CVE-2026-78661 exp:2027-01-18
+CVE-2026-97044 exp:2027-01-18
+CVE-2026-97047 exp:2027-01-18
+CVE-2026-97048 exp:2027-01-18
+CVE-2026-97049 exp:2027-01-18
+CVE-2026-97050 exp:2027-01-18
+CVE-2026-97053 exp:2027-01-18

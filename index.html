@@ -159,7 +159,7 @@
     <hr>
     <pre id="log"></pre>
     <hr>
-    <div class="c">*** NO REFUNDS ***<br>KEEP THIS RECEIPT. OR DON'T.</div>
+    <div class="c">*** NO REFUNDS ***<br>KEEP THIS RECEIPT. OR DON'T.<br><span id="version"></span></div>
   </aside>
 </main>
 
@@ -220,6 +220,7 @@ function cell(tr, text, cls) {
 
 function render(s) {
   last = s;
+  $("version").textContent = `SAASS v${s.version}`;
   const busy = s.job.running;
   const rows = s.containers;
   const pending = rows.filter(updatable);

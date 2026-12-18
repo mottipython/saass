@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+VERSION = "1.0.0"
 SOCKET = "/var/run/docker.sock"
 PORT = int(os.environ.get("PORT", "8099"))
 CHECK_HOURS = float(os.environ.get("CHECK_HOURS", "6"))
@@ -214,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
         if name in FONTS:
             return self.send(200, FONTS[name], "font/ttf")
         if self.path == "/api/state":
-            return self.send(200, {**state, "job": job, "ignore": sorted(IGNORE)})
+            return self.send(200, {**state, "job": job, "ignore": sorted(IGNORE), "version": VERSION})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -250,5 +251,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=scheduler, daemon=True).start()
-    print(f"saass on :{PORT}, ignoring {sorted(IGNORE)}", flush=True)
+    print(f"saass {VERSION} on :{PORT}, ignoring {sorted(IGNORE)}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

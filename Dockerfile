@@ -1,6 +1,9 @@
 FROM docker:29-cli AS cli
 
 FROM python:3.13-alpine
+# Patched Alpine packages; pip is not needed at runtime and only adds CVEs.
+RUN apk upgrade --no-cache \
+ && rm -rf /usr/local/lib/python3.13/site-packages/pip* /usr/local/bin/pip*
 COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 WORKDIR /app
