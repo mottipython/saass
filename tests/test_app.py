@@ -1,0 +1,189 @@
+"""Tests for the checker and the HTTP guards. No Docker needed: the Engine API is faked."""
+import http.client
+import json
+import os
+import random
+import sys
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app  # noqa: E402
+
+HOST = f"localhost:{app.PORT}"
+
+
+def container(name="web", image="nginx:latest", image_id="sha256:aaa", project="stack", state="running"):
+    labels = {}
+    if project:
+        labels = {
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": name,
+            "com.docker.compose.project.working_dir": "/srv/stack",
+            "com.docker.compose.project.config_files": "/srv/stack/compose.yml",
+        }
+    return {"Id": "f" * 64, "Names": [f"/{name}"], "Image": image, "ImageID": image_id, "State": state, "Labels": labels}
+
+
+def fake_api(local_id="sha256:aaa", local_digest="sha256:111", remote_digest="sha256:111", registry=True):
+    def api(path, method="GET"):
+        if path.startswith("/images/"):
+            return {"Id": local_id, "RepoDigests": [f"nginx@{local_digest}"]}
+        if path.startswith("/distribution/"):
+            if not registry:
+                raise RuntimeError("401: unauthorized")
+            return {"Descriptor": {"digest": remote_digest}}
+        raise AssertionError(path)
+    return api
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self):
+        self.real_api = app.api
+
+    def tearDown(self):
+        app.api = self.real_api
+
+    def status(self, c, **kw):
+        app.api = fake_api(**kw)
+        return app.check_container(c)
+
+    def test_current(self):
+        self.assertEqual(self.status(container())["status"], "current")
+
+    def test_registry_has_newer(self):
+        row = self.status(container(), remote_digest="sha256:222")
+        self.assertEqual(row["status"], "update")
+
+    def test_pulled_but_not_recreated(self):
+        row = self.status(container(image_id="sha256:old"))
+        self.assertEqual(row["status"], "update")
+        self.assertIn("not recreated", row["detail"])
+
+    def test_local_image(self):
+        self.assertEqual(self.status(container(), registry=False)["status"], "local")
+
+    def test_ignored(self):
+        app.IGNORE.add("vm")
+        try:
+            self.assertEqual(self.status(container(name="vm"))["status"], "ignored")
+        finally:
+            app.IGNORE.discard("vm")
+
+    def test_not_compose_flagged(self):
+        row = self.status(container(project=""), remote_digest="sha256:222")
+        self.assertEqual(row["status"], "update")
+        self.assertIn("by hand", row["detail"])
+
+    def test_update_skips_unknown_names(self):
+        app.state["containers"] = []
+        app.job["log"] = ""
+        real_check = app.run_check
+        app.run_check = lambda: None
+        try:
+            self.assertTrue(app.run_update(["nope", "../../etc"]))
+        finally:
+            app.run_check = real_check
+        self.assertIn("skip nope", app.job["log"])
+
+
+class HttpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        app.run_check = lambda: None  # no Docker here
+        app.start_job = lambda *a: False
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def request(self, method, path, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for k, v in (headers or {}).items():
+            conn.putheader(k, v)
+        data = body if isinstance(body, bytes) else (body or "").encode()
+        conn.putheader("Content-Length", str(len(data)))
+        conn.endheaders(data)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status
+
+    def test_page_and_state(self):
+        self.assertEqual(self.request("GET", "/", {"Host": HOST}), 200)
+        self.assertEqual(self.request("GET", "/api/state", {"Host": HOST}), 200)
+        self.assertEqual(self.request("GET", "/fonts/ReenieBeanie.ttf", {"Host": HOST}), 200)
+
+    def test_rebinding_host_refused(self):
+        self.assertEqual(self.request("GET", "/api/state", {"Host": "evil.example:8099"}), 403)
+
+    def test_post_needs_header(self):
+        self.assertEqual(self.request("POST", "/api/check", {"Host": HOST}), 403)
+
+    def test_post_cross_origin_refused(self):
+        h = {"Host": HOST, "X-Requested-With": "saass", "Origin": "http://evil.example"}
+        self.assertEqual(self.request("POST", "/api/check", h), 403)
+
+    def test_post_same_origin_ok(self):
+        h = {"Host": HOST, "X-Requested-With": "saass", "Origin": f"http://{HOST}"}
+        self.assertEqual(self.request("POST", "/api/check", h), 202)
+
+    def test_bad_content_length(self):
+        h = {"Host": HOST, "X-Requested-With": "saass"}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        for value in ("-5", "abc", "99999999"):
+            conn.putrequest("POST", "/api/update", skip_host=True)
+            for k, v in {**h, "Content-Length": value}.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400, value)
+            conn.close()
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+
+    def test_no_path_traversal(self):
+        for p in ("/fonts/../app.py", "/fonts/%2e%2e/app.py", "/fonts/", "/index.html"):
+            self.assertEqual(self.request("GET", p, {"Host": HOST}), 404, p)
+
+    def test_fuzz(self):
+        """Random paths, headers and bodies: never a 5xx, server stays up."""
+        seed = int(os.environ.get("FUZZ_SEED", random.randrange(1 << 30)))
+        rounds = int(os.environ.get("FUZZ_ROUNDS", "300"))
+        rng = random.Random(seed)
+        paths = ["/", "/api/state", "/api/check", "/api/update", "/api/prune", "/fonts/x.ttf", "/%00", "/api/update?x=1"]
+        printable = "".join(chr(c) for c in range(32, 127))
+
+        def junk(n):
+            return "".join(rng.choice(printable) for _ in range(rng.randrange(n)))
+
+        for i in range(rounds):
+            method = rng.choice(["GET", "POST"])
+            path = rng.choice(paths) if rng.random() < .7 else "/" + junk(40).replace(" ", "")
+            headers = {"Host": rng.choice([HOST, junk(20), "localhost"])}
+            if rng.random() < .6:
+                headers["X-Requested-With"] = rng.choice(["saass", junk(10)])
+            if rng.random() < .3:
+                headers["Origin"] = rng.choice([f"http://{HOST}", junk(30)])
+            body = rng.choice([
+                b"", b"{", b"[]", b"null", b'{"names": 5}', b'{"names": [1, {}, "x"]}',
+                json.dumps({"names": [junk(20) for _ in range(rng.randrange(5))]}).encode(),
+                bytes(rng.randrange(256) for _ in range(rng.randrange(200))),
+            ])
+            case = f"seed={seed} round={i} {method} {path!r} {headers} {body!r}"
+            try:
+                code = self.request(method, path, headers, body)
+            except (http.client.HTTPException, OSError) as e:
+                self.fail(f"{e!r}: {case}")
+            self.assertLess(code, 500, case)
+        self.assertEqual(self.request("GET", "/api/state", {"Host": HOST}), 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

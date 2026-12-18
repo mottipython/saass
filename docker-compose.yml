@@ -1,0 +1,17 @@
+# SAASS (SAASS As A Stupid Service): web page that checks every container for
+# a newer image and updates compose containers with `docker compose pull` + `up -d`.
+#
+# The Docker socket gives root-equivalent power, so the page binds to this
+# machine only. Put your own settings in docker-compose.override.yml (see
+# docker-compose.override.example.yml): it is merged automatically.
+services:
+  saass:
+    image: ghcr.io/mottipython/saass:latest
+    container_name: saass
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8099:8099"
+    environment:
+      CHECK_HOURS: "6"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

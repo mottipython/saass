@@ -1,0 +1,56 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snyk:
+    name: Snyk Code
+    runs-on: ubuntu-latest
+    # Fork pull requests cannot read the token; they are covered by CI and Trivy.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: snyk/actions/setup@master
+      - name: snyk code test
+        if: env.SNYK_TOKEN != ''
+        run: snyk code test --severity-threshold=low
+      - name: Token missing
+        if: env.SNYK_TOKEN == ''
+        run: echo "::warning::SNYK_TOKEN repository secret is not set, so Snyk did not run."
+
+  image-scan:
+    name: Trivy image scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t saass:scan .
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: saass:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  fuzz:
+    name: Fuzz the HTTP handler
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: 50,000 random requests (more on the weekly run)
+        run: python -m unittest tests.test_app.HttpTests.test_fuzz
+        env:
+          FUZZ_ROUNDS: ${{ github.event_name == 'schedule' && '300000' || '50000' }}

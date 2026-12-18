@@ -1,0 +1,12 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "S", "BLE"]
+ignore = ["S104", "S603", "S607", "S311"]
+
+[tool.ruff.lint.per-file-ignores]
+# Background threads must log and carry on, whatever went wrong.
+"app.py" = ["BLE001"]
+"tests/*" = ["S101", "E402"]

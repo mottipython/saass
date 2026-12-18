@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pipx run ruff check .
+      - run: python -m unittest discover -s tests -v
+      - name: Image builds and answers
+        run: |
+          docker build -t saass:ci .
+          docker run -d --name saass -p 127.0.0.1:8099:8099 -v /var/run/docker.sock:/var/run/docker.sock saass:ci
+          for i in $(seq 20); do curl -sf http://localhost:8099/api/state && break; sleep 1; done
+          curl -sf http://localhost:8099/ | grep -q SAASS

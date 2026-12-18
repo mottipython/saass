@@ -1,0 +1,14 @@
+# Copy to docker-compose.override.yml and edit.
+# Mount every compose project directory at the SAME path it has on the host,
+# read-only, so compose inside the container sees the same files and .env.
+services:
+  saass:
+    security_opt:
+      - label=disable   # SELinux hosts (Fedora and friends)
+    environment:
+      TZ: Europe/London
+      # Container names never touched. SAASS always skips itself.
+      IGNORE: some-vm,another-container
+    volumes:
+      - /home/me/media-stack:/home/me/media-stack:ro
+      - /srv/other-project:/srv/other-project:ro
