@@ -53,6 +53,25 @@ class CheckTests(unittest.TestCase):
     def test_current(self):
         self.assertEqual(self.status(container())["status"], "current")
 
+    def test_one_odd_answer_does_not_stop_the_check(self):
+        real = fake_api()
+
+        def answers(**odd):
+            app.api = lambda path, method="GET": odd.get(path.split("/")[1], real(path))
+            return app.check_container(container())["status"]
+
+        self.assertEqual(answers(images={"Id": "sha256:aaa", "RepoDigests": None}), "update")
+        self.assertEqual(answers(distribution={}), "local")
+
+    def test_unreadable_local_image_is_not_an_update(self):
+        def api(path, method="GET"):
+            if path.startswith("/images/"):
+                raise TimeoutError
+            return fake_api()(path)
+
+        app.api = api
+        self.assertEqual(app.check_container(container())["status"], "local")
+
     def test_registry_has_newer(self):
         row = self.status(container(), remote_digest="sha256:222")
         self.assertEqual(row["status"], "update")
@@ -64,6 +83,40 @@ class CheckTests(unittest.TestCase):
 
     def test_local_image(self):
         self.assertEqual(self.status(container(), registry=False)["status"], "local")
+
+    def test_slow_registry_does_not_stop_the_check(self):
+        answer = fake_api()
+
+        def api(path, method="GET"):
+            if path.startswith("/containers/"):
+                return [container("slow", image="slow/app"), container("web")]
+            if path == "/distribution/slow%2Fapp/json":
+                raise TimeoutError("timed out")
+            return answer(path)
+        app.api = api
+        real_state = dict(app.state)
+        try:
+            app.run_check()
+            self.assertEqual({r["name"]: r["status"] for r in app.state["containers"]},
+                             {"slow": "local", "web": "current"})
+        finally:
+            app.state.update(real_state)
+
+    def test_update_keeps_the_stacks_env_file(self):
+        c = container()
+        c["Labels"]["com.docker.compose.project.working_dir"] = "/"
+        c["Labels"]["com.docker.compose.project.environment_file"] = "/srv/prod.env"
+        real = app.sh, app.run_check, app.state["containers"]
+        ran = []
+        app.state["containers"] = [self.status(c, remote_digest="sha256:222")]
+        app.sh, app.run_check = lambda cmd, cwd: ran.append(cmd) or True, lambda: None
+        try:
+            self.assertTrue(app.run_update(["web"]))
+        finally:
+            app.sh, app.run_check, app.state["containers"] = real
+        self.assertEqual(len(ran), 2)
+        for cmd in ran:
+            self.assertEqual(cmd[cmd.index("--env-file") + 1], "/srv/prod.env")
 
     def test_ignored(self):
         app.IGNORE.add("vm")
