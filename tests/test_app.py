@@ -53,6 +53,25 @@ class CheckTests(unittest.TestCase):
     def test_current(self):
         self.assertEqual(self.status(container())["status"], "current")
 
+    def test_one_odd_answer_does_not_stop_the_check(self):
+        real = fake_api()
+
+        def answers(**odd):
+            app.api = lambda path, method="GET": odd.get(path.split("/")[1], real(path))
+            return app.check_container(container())["status"]
+
+        self.assertEqual(answers(images={"Id": "sha256:aaa", "RepoDigests": None}), "update")
+        self.assertEqual(answers(distribution={}), "local")
+
+    def test_unreadable_local_image_is_not_an_update(self):
+        def api(path, method="GET"):
+            if path.startswith("/images/"):
+                raise TimeoutError
+            return fake_api()(path)
+
+        app.api = api
+        self.assertEqual(app.check_container(container())["status"], "local")
+
     def test_registry_has_newer(self):
         row = self.status(container(), remote_digest="sha256:222")
         self.assertEqual(row["status"], "update")

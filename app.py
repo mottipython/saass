@@ -84,16 +84,17 @@ def check_container(c):
     try:
         local = api(f"/images/{quote(ref, safe='')}/json")
     except API_ERRORS:
-        local = None
+        row["status"], row["detail"] = "local", "couldn't read the local image"
+        return row
     try:
         remote = api(f"/distribution/{quote(ref, safe='')}/json")["Descriptor"]["digest"]
-    except API_ERRORS:
+    except (*API_ERRORS, KeyError, TypeError):
         row["status"], row["detail"] = "local", "built locally or registry unreachable"
         return row
-    repo_digests = [d.split("@", 1)[1] for d in (local or {}).get("RepoDigests", [])]
+    repo_digests = [d.split("@", 1)[1] for d in local.get("RepoDigests") or []]
     if remote not in repo_digests:
         row["status"], row["detail"] = "update", remote[:19]
-    elif local and c["ImageID"] != local["Id"]:
+    elif c["ImageID"] != local["Id"]:
         row["status"], row["detail"] = "update", "newer image pulled, container not recreated"
     else:
         row["status"] = "current"
@@ -147,7 +148,7 @@ def run_update(names):
             ok = False
             continue
         base = ["docker", "compose", "-p", project, "--project-directory", workdir]
-        for f in files.split(","):
+        for f in filter(None, files.split(",")):
             base += ["-f", f]
         for f in filter(None, env_files.split(",")):
             base += ["--env-file", f]
