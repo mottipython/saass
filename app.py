@@ -27,6 +27,7 @@ HERE = Path(__file__).parent
 INDEX = (HERE / "index.html").read_bytes()
 FONTS = {f.name: f.read_bytes() for f in (HERE / "fonts").glob("*.ttf")}
 SELF_ID = socket.gethostname()
+API_ERRORS = (RuntimeError, OSError, http.client.HTTPException)
 
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
 
@@ -70,6 +71,7 @@ def check_container(c):
         "service": labels.get("com.docker.compose.service", ""),
         "workdir": labels.get("com.docker.compose.project.working_dir", ""),
         "files": labels.get("com.docker.compose.project.config_files", ""),
+        "env_files": labels.get("com.docker.compose.project.environment_file", ""),
         "status": "",
         "detail": "",
     }
@@ -81,11 +83,11 @@ def check_container(c):
         return row
     try:
         local = api(f"/images/{quote(ref, safe='')}/json")
-    except RuntimeError:
+    except API_ERRORS:
         local = None
     try:
         remote = api(f"/distribution/{quote(ref, safe='')}/json")["Descriptor"]["digest"]
-    except RuntimeError:
+    except API_ERRORS:
         row["status"], row["detail"] = "local", "built locally or registry unreachable"
         return row
     repo_digests = [d.split("@", 1)[1] for d in (local or {}).get("RepoDigests", [])]
@@ -136,9 +138,9 @@ def run_update(names):
         if not r or r["status"] != "update" or not r["project"]:
             log(f"skip {n}: not an updatable compose container\n")
             continue
-        stacks.setdefault((r["project"], r["workdir"], r["files"]), []).append(r["service"])
+        stacks.setdefault((r["project"], r["workdir"], r["files"], r["env_files"]), []).append(r["service"])
     ok = True
-    for (project, workdir, files), services in stacks.items():
+    for (project, workdir, files, env_files), services in stacks.items():
         log(f"\n== {project}: {', '.join(services)}\n")
         if not Path(workdir).is_dir():
             log(f"!! {workdir} is not mounted into this container\n")
@@ -147,6 +149,8 @@ def run_update(names):
         base = ["docker", "compose", "-p", project, "--project-directory", workdir]
         for f in files.split(","):
             base += ["-f", f]
+        for f in filter(None, env_files.split(",")):
+            base += ["--env-file", f]
         ok &= (sh(base + ["pull", "-q", "--ignore-buildable", *services], workdir)
                and sh(base + ["up", "-d", "--no-deps", *services], workdir))
     log("\n== double-checking my own work, as one does\n")
