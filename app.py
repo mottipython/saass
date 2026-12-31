@@ -34,6 +34,7 @@ HERE = Path(__file__).parent
 INDEX = (HERE / "index.html").read_bytes()
 FONTS = {f.name: f.read_bytes() for f in (HERE / "fonts").glob("*.ttf")}
 SELF_ID = socket.gethostname()
+API_ERRORS = (RuntimeError, OSError, http.client.HTTPException)
 
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
 
@@ -147,6 +148,7 @@ def check_container(c):
         "service": labels.get("com.docker.compose.service", ""),
         "workdir": labels.get("com.docker.compose.project.working_dir", ""),
         "files": labels.get("com.docker.compose.project.config_files", ""),
+        "env_files": labels.get("com.docker.compose.project.environment_file", ""),
         "status": "",
         "detail": "",
     }
@@ -158,17 +160,18 @@ def check_container(c):
         return row
     try:
         local = api(f"/images/{quote(ref, safe='')}/json")
-    except RuntimeError:
-        local = None
+    except API_ERRORS:
+        row["status"], row["detail"] = "local", "couldn't read the local image"
+        return row
     try:
         remote = api(f"/distribution/{quote(ref, safe='')}/json")["Descriptor"]["digest"]
-    except RuntimeError:
+    except (*API_ERRORS, KeyError, TypeError):
         row["status"], row["detail"] = "local", "built locally or registry unreachable"
         return row
-    repo_digests = [d.split("@", 1)[1] for d in (local or {}).get("RepoDigests", [])]
+    repo_digests = [d.split("@", 1)[1] for d in local.get("RepoDigests") or []]
     if remote not in repo_digests:
         row["status"], row["detail"] = "update", remote[:19]
-    elif local and c["ImageID"] != local["Id"]:
+    elif c["ImageID"] != local["Id"]:
         row["status"], row["detail"] = "update", "newer image pulled, container not recreated"
     else:
         row["status"] = "current"
@@ -213,9 +216,9 @@ def run_update(names):
         if not r or r["status"] != "update" or not r["project"]:
             log(f"skip {n}: not an updatable compose container\n")
             continue
-        stacks.setdefault((r["project"], r["workdir"], r["files"]), []).append(r)
+        stacks.setdefault((r["project"], r["workdir"], r["files"], r["env_files"]), []).append(r)
     ok = True
-    for (project, workdir, files), members in stacks.items():
+    for (project, workdir, files, env_files), members in stacks.items():
         services = [r["service"] for r in members]
         log(f"\n== {project}: {', '.join(services)}\n")
         if not Path(workdir).is_dir():
@@ -223,8 +226,10 @@ def run_update(names):
             ok = False
             continue
         base = ["docker", "compose", "-p", project, "--project-directory", workdir]
-        for f in files.split(","):
+        for f in filter(None, files.split(",")):
             base += ["-f", f]
+        for f in filter(None, env_files.split(",")):
+            base += ["--env-file", f]
         # Wait for health, except when starting stopped containers: one-shot jobs exit by design.
         wait = ["--wait", "--wait-timeout", WAIT_SECONDS] if all(r["state"] == "running" for r in members) else []
         ok &= (sh(base + ["pull", "-q", "--ignore-buildable", *services], workdir)
