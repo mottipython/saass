@@ -101,6 +101,17 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((row["status"], row["image"]), ("update", "nginx:latest"))
         self.assertEqual(answers("sha256:aaa")["status"], "local")
 
+    def test_busy_registry_is_asked_again(self):
+        replies = [RuntimeError("429: toomanyrequests"), {"Descriptor": {"digest": "sha256:1"}}]
+        with mock.patch.object(app.time, "sleep") as sleep:
+            with mock.patch.object(app, "api", side_effect=replies):
+                self.assertEqual(app.registry_digest("x"), "sha256:1")
+            for error, tries in (("429: busy", 5), ("401: no", 1)):
+                with mock.patch.object(app, "api", side_effect=RuntimeError(error)) as api:
+                    self.assertRaises(RuntimeError, app.registry_digest, "x")
+                self.assertEqual(api.call_count, tries)
+        self.assertEqual(sleep.call_count, 5)
+
     def test_local_image(self):
         self.assertEqual(self.status(container(), registry=False)["status"], "local")
 

@@ -156,6 +156,17 @@ def api(path, method="GET"):
         conn.close()
 
 
+def registry_digest(ref):
+    """Registries turn requests away at random when busy (429), so ask a few times."""
+    for wait in (1, 2, 4, 8, 0):
+        try:
+            return api(f"/distribution/{quote(ref, safe='')}/json")["Descriptor"]["digest"]
+        except RuntimeError as e:
+            if not wait or not str(e).startswith("429"):
+                raise
+            time.sleep(wait)
+
+
 def check_container(c):
     labels = c["Labels"]
     name = c["Names"][0].lstrip("/")
@@ -192,7 +203,7 @@ def check_container(c):
         row["status"], row["detail"] = "local", "couldn't read the local image"
         return row
     try:
-        remote = api(f"/distribution/{quote(ref, safe='')}/json")["Descriptor"]["digest"]
+        remote = registry_digest(ref)
     except (*API_ERRORS, KeyError, TypeError):
         row["status"], row["detail"] = "local", "built locally or registry unreachable"
         return row
