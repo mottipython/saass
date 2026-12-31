@@ -10,6 +10,7 @@ import math
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -20,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SOCKET = "/var/run/docker.sock"
 PORT = int(os.environ.get("PORT", "8099"))
 CHECK_HOURS = float(os.environ.get("CHECK_HOURS", "6"))
@@ -29,6 +30,7 @@ ALLOWED_HOSTS = {h.strip() for h in os.environ.get(
     "ALLOWED_HOSTS", f"localhost:{PORT},127.0.0.1:{PORT}").split(",")}
 NTFY_URL = os.environ.get("NTFY_URL", "")
 SETTINGS_FILE = Path(os.environ.get("DATA_DIR", "/data")) / "settings.json"
+UPGRADE_FILE = SETTINGS_FILE.with_name("upgrade.json")  # exists while SAASS replaces itself
 WAIT_SECONDS = "180"
 HERE = Path(__file__).parent
 INDEX = (HERE / "index.html").read_bytes()
@@ -167,12 +169,20 @@ def check_container(c):
         "workdir": labels.get("com.docker.compose.project.working_dir", ""),
         "files": labels.get("com.docker.compose.project.config_files", ""),
         "env_files": labels.get("com.docker.compose.project.environment_file", ""),
+        "image_id": c["ImageID"],
+        "self": c["Id"].startswith(SELF_ID),
         "status": "",
         "detail": "",
     }
-    if name in IGNORE or c["Id"].startswith(SELF_ID):
+    if name in IGNORE:
         row["status"] = "ignored"
         return row
+    if ref.startswith("sha256:"):
+        # Docker lists the bare ID once the tag has moved to a newer image: ask what the container was made from.
+        try:
+            ref = row["image"] = api(f"/containers/{c['Id']}/json")["Config"]["Image"]
+        except API_ERRORS:
+            pass
     if ref.startswith("sha256:"):
         row["status"], row["detail"] = "local", "untagged image"
         return row
@@ -226,6 +236,15 @@ def sh(cmd, cwd):
     return proc.wait() == 0
 
 
+def compose(r):
+    cmd = ["docker", "compose", "-p", r["project"], "--project-directory", r["workdir"]]
+    for f in filter(None, r["files"].split(",")):
+        cmd += ["-f", f]
+    for f in filter(None, r["env_files"].split(",")):
+        cmd += ["--env-file", f]
+    return cmd
+
+
 def run_update(names):
     rows = {r["name"]: r for r in state["containers"]}
     stacks = {}
@@ -236,18 +255,14 @@ def run_update(names):
             continue
         stacks.setdefault((r["project"], r["workdir"], r["files"], r["env_files"]), []).append(r)
     ok = True
-    for (project, workdir, files, env_files), members in stacks.items():
+    for (project, workdir, *_), members in stacks.items():
         services = [r["service"] for r in members]
         log(f"\n== {project}: {', '.join(services)}\n")
         if not Path(workdir).is_dir():
             log(f"!! {workdir} is not mounted into this container\n")
             ok = False
             continue
-        base = ["docker", "compose", "-p", project, "--project-directory", workdir]
-        for f in filter(None, files.split(",")):
-            base += ["-f", f]
-        for f in filter(None, env_files.split(",")):
-            base += ["--env-file", f]
+        base = compose(members[0])
         # Wait for health, except when starting stopped containers: one-shot jobs exit by design.
         wait = ["--wait", "--wait-timeout", WAIT_SECONDS] if all(r["state"] == "running" for r in members) else []
         ok &= (sh(base + ["pull", "-q", "--ignore-buildable", *services], workdir)
@@ -255,6 +270,71 @@ def run_update(names):
     log("\n== double-checking my own work, as one does\n")
     run_check()
     return ok
+
+
+def split_self(names):
+    """Separate SAASS's own container: it has to go last, because replacing it ends this process."""
+    me = next((r for r in state["containers"] if r.get("self") and r["name"] in names
+               and r["status"] == "update" and r["project"]), None)
+    return [n for n in names if not me or n != me["name"]], me
+
+
+def upgrade_self(r):
+    """A container cannot recreate itself, so a helper running the current image does it."""
+    log("\n== replacing myself. hold my clipboard\n")
+    if not sh(["docker", "pull", "-q", r["image"]], "/"):
+        return False
+    paths = [f for f in f"{r['files']},{r['env_files']}".split(",") if f]
+    mounts = []
+    for d in sorted({r["workdir"], *(str(Path(f).parent) for f in paths)}):
+        mounts += ["--mount", f"type=bind,src={d},dst={d},readonly"]
+    UPGRADE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    UPGRADE_FILE.write_text("{}")
+    if not sh(["docker", "run", "-d", "--rm", "--name", "saass-upgrade", "--network", "none", "--no-healthcheck",
+               "--security-opt", "label=disable", "--volumes-from", SELF_ID, *mounts,
+               "-e", f"DATA_DIR={UPGRADE_FILE.parent}", r["image_id"],
+               "python", "-u", "app.py", "upgrade", json.dumps(r)], "/"):
+        UPGRADE_FILE.unlink()
+        return False
+    return finish_upgrade()
+
+
+def upgrade_helper(r):
+    """Runs in the helper container: swap SAASS, and put the old image back if the new one is not healthy."""
+    ok = False
+    try:
+        up = [*compose(r), "up", "-d", "--no-deps", "--pull", "never", "--wait", "--wait-timeout", WAIT_SECONDS, r["service"]]
+        ok = sh(up, r["workdir"])
+        if not ok:
+            log("\n!! the new me is no good. putting the old me back\n")
+            sh(["docker", "tag", r["image_id"], r["image"]], "/")
+            sh(up, r["workdir"])
+    except Exception as e:
+        log(f"\n!! {e}\n")
+    finally:
+        tmp = UPGRADE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ok": ok, "log": job["log"]}))
+        tmp.replace(UPGRADE_FILE)
+
+
+def finish_upgrade():
+    """Wait for the helper's verdict. Normally the replacement container gets to read it."""
+    deadline = time.monotonic() + 600
+    result = {}
+    while "ok" not in result and time.monotonic() < deadline:
+        time.sleep(1)
+        result = json.loads(UPGRADE_FILE.read_text())
+    UPGRADE_FILE.unlink()
+    ok = result.get("ok", False)
+    log(result.get("log", "\n!! the helper never reported back\n"))
+    notify(f"upgraded myself, now v{VERSION}" if ok else f"FAILED to upgrade myself, still v{VERSION}")
+    return ok
+
+
+def run_manual(names):
+    names, me = split_self(names)
+    ok = run_update(names) if names or not me else True
+    return (upgrade_self(me) and ok) if me else ok
 
 
 def run_prune():
@@ -272,16 +352,17 @@ def notify(text):
 
 
 def run_scheduled(names):
+    names, me = split_self(names)
     ok = False
     try:
-        ok = run_update(names)
+        ok = run_update(names) if names else True
         if settings["prune"]:
             ok &= run_prune()
     finally:
-        result = f"{'updated' if ok else 'FAILED, read the log'}: {', '.join(names)}"
+        result = f"{'updated' if ok else 'FAILED, read the log'}: {', '.join(names)}" if names else "only myself to upgrade"
         notify(result)
         record(last_result=result)
-    return ok
+    return (upgrade_self(me) and ok) if me else ok
 
 
 def start_job(title, fn, *args):
@@ -406,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(names, list):
                 return self.send(400, {"error": "names must be a list"})
             names = [n for n in names if isinstance(n, str)]
-            started = start_job(f"Dragging {len(names)} container(s) into the present", run_update, names)
+            started = start_job(f"Dragging {len(names)} container(s) into the present", run_manual, names)
         elif self.path == "/api/prune":
             started = start_job("Hauling old images to the curb", run_prune)
         else:
@@ -415,7 +496,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["upgrade"]:
+        sys.exit(upgrade_helper(json.loads(sys.argv[2])))
     load_settings()
+    if UPGRADE_FILE.exists():
+        start_job("Replacing myself with a newer me", finish_upgrade)
     threading.Thread(target=scheduler, daemon=True).start()
     print(f"saass {VERSION} on :{PORT}, ignoring {sorted(IGNORE)}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -9,6 +9,11 @@
   slot has passed since `handled`, a check plus `run_scheduled()`. Settings
   and the last result live in `/data/settings.json`. A slot stays open while
   no registry answers, so a machine that boots offline catches up.
+- Self-upgrade: `upgrade_self()` pulls the new image, then starts
+  `saass-upgrade` from the *running* image (`app.py upgrade <row>`), which has
+  the socket and `/data` through `--volumes-from`. It runs compose, rolls back
+  on failure and writes `/data/upgrade.json`; whichever SAASS is alive then
+  reads it in `finish_upgrade()`.
 - `index.html`: the whole UI, no build step. Fonts are bundled in `fonts/` and
   served by `app.py` from an in-memory allow-list.
 - `tests/test_app.py`: fake Engine API, HTTP guard tests, and the fuzz test

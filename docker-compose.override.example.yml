@@ -9,7 +9,7 @@ services:
       TZ: Europe/London   # the update schedule uses this time zone
       # Report scheduled updates to an ntfy topic (optional).
       # NTFY_URL: https://ntfy.example/my-topic
-      # Container names never touched. SAASS always skips itself.
+      # Container names never touched. Add saass to stop it upgrading itself.
       IGNORE: some-vm,another-container
     volumes:
       - /home/me/media-stack:/home/me/media-stack:ro

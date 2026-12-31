@@ -30,7 +30,11 @@ image and, when you tell it to, updates them. It is a little rude about it.
 - **Take out the trash** runs `docker image prune -f`.
 - Containers built locally are shown but not touched. Containers that weren't
   started by compose are flagged for you to update by hand. Anything in
-  `IGNORE` is left alone. SAASS never updates itself.
+  `IGNORE` is left alone.
+- SAASS upgrades itself the same way, always last. A short-lived helper
+  container swaps it for the new version and puts the old one back if the new
+  one isn't healthy within 3 minutes. Untick its **Auto** box to keep it out of
+  the schedule. This needs the published image, not a local build.
 
 ## Install
 
@@ -61,7 +65,7 @@ override.
 | --- | --- | --- |
 | `CHECK_HOURS` | `6` | How often to check registries, until you save another value on the page |
 | `TZ` | UTC | Time zone of the update schedule |
-| `NTFY_URL` | (empty) | [ntfy](https://ntfy.sh) topic URL told about each scheduled update and failure |
+| `NTFY_URL` | (empty) | [ntfy](https://ntfy.sh) topic URL told about each scheduled update, self-upgrade and failure |
 | `DATA_DIR` | `/data` | Where the schedule is saved. Keep it on a volume |
 | `IGNORE` | (empty) | Comma-separated container names never touched |
 | `PORT` | `8099` | Port inside the container |

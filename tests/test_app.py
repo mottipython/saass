@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 
 app.SETTINGS_FILE = Path(tempfile.mkdtemp()) / "settings.json"
+app.UPGRADE_FILE = app.SETTINGS_FILE.with_name("upgrade.json")
 
 HOST = f"localhost:{app.PORT}"
 
@@ -86,6 +87,19 @@ class CheckTests(unittest.TestCase):
         row = self.status(container(image_id="sha256:old"))
         self.assertEqual(row["status"], "update")
         self.assertIn("not recreated", row["detail"])
+
+    def test_tag_moved_to_a_newer_pull(self):
+        def answers(made_from):
+            def api(path, method="GET"):
+                if path.startswith("/containers/"):
+                    return {"Config": {"Image": made_from}}
+                return fake_api(local_id="sha256:new")(path)
+            app.api = api
+            return app.check_container(container(image="sha256:aaa"))
+
+        row = answers("nginx:latest")
+        self.assertEqual((row["status"], row["image"]), ("update", "nginx:latest"))
+        self.assertEqual(answers("sha256:aaa")["status"], "local")
 
     def test_local_image(self):
         self.assertEqual(self.status(container(), registry=False)["status"], "local")
@@ -419,6 +433,78 @@ class ScheduleTests(unittest.TestCase):
         prune.assert_called_once()
         self.assertIn("ntfy:", app.job["log"])
         self.assertEqual(app.history["last_result"], "updated: web")
+
+
+class SelfUpgradeTests(unittest.TestCase):
+    ME = {"name": "saass", "image": "x/saass:latest", "image_id": "sha256:old", "project": "saass", "service": "saass",
+          "workdir": "/srv/saass", "files": "/srv/saass/a.yml,/etc/b.yml", "env_files": "", "status": "update",
+          "state": "running", "self": True}
+
+    def setUp(self):
+        self.ran = []
+        self.fail = lambda cmd: False
+        for p in (
+            mock.patch.object(app, "sh", lambda cmd, cwd: self.ran.append(cmd) or not self.fail(cmd)),
+            mock.patch.object(app.time, "sleep", lambda s: None),
+            mock.patch.object(app, "notify"),
+            mock.patch.dict(app.job, log=""),
+            mock.patch.dict(app.state, containers=[self.ME, {**self.ME, "name": "web", "self": False}]),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(app.UPGRADE_FILE.unlink, missing_ok=True)
+
+    def result(self):
+        return json.loads(app.UPGRADE_FILE.read_text())
+
+    def test_self_is_checked_and_marked(self):
+        with mock.patch.object(app, "SELF_ID", "f" * 12), mock.patch.object(app, "api", fake_api(remote_digest="sha256:2")):
+            row = app.check_container(container("saass"))
+        self.assertEqual((row["self"], row["status"]), (True, "update"))
+
+    def test_self_goes_last(self):
+        order = []
+        with (mock.patch.object(app, "run_update", lambda n: order.append(n) or True),
+              mock.patch.object(app, "upgrade_self", lambda r: order.append(r["name"]) or True),
+              mock.patch.object(app, "record", lambda **k: order.append("recorded"))):
+            self.assertTrue(app.run_manual(["saass", "web"]))
+            self.assertTrue(app.run_scheduled(["saass", "web"]))
+        self.assertEqual(order, [["web"], "saass", ["web"], "recorded", "saass"])
+
+    def test_helper_runs_old_image_and_sees_every_compose_dir(self):
+        with mock.patch.object(app, "finish_upgrade", lambda: True):
+            self.assertTrue(app.upgrade_self(self.ME))
+        cmd = self.ran[-1]
+        self.assertEqual(cmd[cmd.index("python") - 1], "sha256:old")
+        self.assertEqual([a for a in cmd if a.startswith("type=bind")],
+                         [f"type=bind,src={d},dst={d},readonly" for d in ("/etc", "/srv/saass")])
+
+    def test_failed_pull_or_helper_leaves_nothing_behind(self):
+        for word in ("pull", "run"):
+            self.fail = lambda cmd, word=word: cmd[1] == word
+            self.assertFalse(app.upgrade_self(self.ME))
+            self.assertFalse(app.UPGRADE_FILE.exists())
+
+    def test_healthy_upgrade(self):
+        app.upgrade_helper(self.ME)
+        self.assertTrue(self.result()["ok"])
+        self.assertEqual(len(self.ran), 1)
+        self.assertTrue(app.finish_upgrade())
+        self.assertFalse(app.UPGRADE_FILE.exists())
+
+    def test_unhealthy_upgrade_rolls_back(self):
+        self.fail = lambda cmd: "up" in cmd
+        app.upgrade_helper(self.ME)
+        self.assertFalse(self.result()["ok"])
+        self.assertEqual(self.ran[1], ["docker", "tag", "sha256:old", "x/saass:latest"])
+        self.assertEqual(self.ran[2], self.ran[0])
+        self.assertFalse(app.finish_upgrade())
+
+    def test_silent_helper_times_out(self):
+        app.UPGRADE_FILE.write_text("{}")
+        with mock.patch.object(app.time, "monotonic", side_effect=[0, 1, 601]):
+            self.assertFalse(app.finish_upgrade())
+        self.assertFalse(app.UPGRADE_FILE.exists())
 
 
 if __name__ == "__main__":

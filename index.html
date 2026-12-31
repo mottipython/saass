@@ -232,6 +232,7 @@ function verdict(n) {
 function note(r) {
   if (r.state !== "running") return "asleep on the job";
   if (r.status === "ignored") return "not my department";
+  if (r.self && r.status === "update") return "that's me. be gentle";
   if (r.status === "local") return "you made this? cute";
   if (r.status === "update" && !r.project) return "not compose. do it by hand";
   if (r.detail.startsWith("newer image")) return "pulled, never restarted. classic";
@@ -310,6 +311,7 @@ function makeRow(name) {
 }
 
 function render(s) {
+  if (last && last.version !== s.version) return location.reload();
   if (!last) fillOrders(s.settings);
   if (savingAuto > 0 && last) s = { ...s, settings: { ...s.settings, manual: last.settings.manual } };
   last = s;

@@ -26,6 +26,8 @@ that power behind the page and the page off the network:
   through a shell.
 - Schedule settings are validated field by field before they are saved. The
   notification URL comes from the environment only, never from the page.
+- To upgrade itself, SAASS starts a temporary helper container with the same
+  mounts (Docker socket included), no network and no published ports.
 - Request bodies are capped at 64 KiB and must be a JSON object.
 - Compose project directories are mounted read-only.
 
