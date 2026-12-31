@@ -27,7 +27,7 @@
   .expand { font: 700 15px "Typer"; text-transform: uppercase; letter-spacing: .06em; }
   .expand .s { text-decoration: underline 2px var(--red); text-underline-offset: 3px; }
   .scrawl { font-family: "Pen"; color: var(--pen); line-height: 1; }
-  #quip { position: absolute; left: 430px; top: 54px; font-size: 27px; max-width: 360px; transform: rotate(-4deg); }
+  #quip { cursor: pointer; position: absolute; left: 430px; top: 54px; font-size: 27px; max-width: 360px; transform: rotate(-4deg); }
 
   .fields { display: grid; grid-template-columns: auto 260px; align-content: end; font-size: 13px; border: 2px solid var(--ink); }
   .fields dt, .fields dd { margin: 0; padding: 5px 10px; border-bottom: 1px solid var(--ink); }
@@ -191,7 +191,7 @@
   </aside>
 </main>
 
-<footer>This docket is not legally binding. Neither is <b>:latest</b>. Containers built at home are not inspected, out of politeness.</footer>
+<footer id="smallprint"></footer>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -206,10 +206,114 @@ const QUIPS = [
   "other tools send you a notification. I send you a fix",
   "it's recursive. keep up",
   "a stupid service that does your chores. rude, honestly",
+  "it worked on my machine, so they shipped my machine",
+  "you replaced one subscription with thirty containers. savings!",
+  "I read the changelog. it said \"bug fixes\". riveting",
+  "you don't have a hobby. you have a second job with no pay",
+  "nobody has ever typed docker compose down with confidence",
+  "I have root and a clipboard. be nice",
+  "99.9% uptime. the 0.1% was you, being curious",
+  "somewhere a maintainer just tagged a release and went to bed",
+  "the cloud is someone else's computer. this one's your fault",
+  "every crate here was \"just trying it out\"",
+];
+const now = new Date();
+const today = now.toDateString();
+const OCCASIONS = [
+  [now.getMonth() === 11 && now.getDate() === 31, "new year's eve and you're updating containers. party of one"],
+  [now.getMonth() === 0 && now.getDate() === 1, "new year, same :latest"],
+  [now.getMonth() === 3 && now.getDate() === 1, "I updated everything to Windows. check the date"],
+  [now.getHours() < 5, "it's the middle of the night. the containers are fine. are you?"],
+  [now.getDay() === 5 && now.getHours() >= 15, "updating on a friday afternoon. I admire people with nothing to lose"],
+  [now.getDay() === 1 && now.getHours() < 12, "monday morning. let's both pretend we're ready"],
+];
+
+// Remarks on known cargo, matched against the image name. First match wins.
+// The second crate of a kind gets the second remark, later ones a REPEAT.
+const CARGO = [
+  [/saass/, "inspected myself. flawless. no conflict of interest"],
+  [/portainer/, "a container for staring at containers. so, management"],
+  [/watchtower/, "we used to work the same pier. we don't talk about it"],
+  [/diun/, "spots the update, writes you a letter about it. a poet"],
+  [/postgres|pgvector/, "when did you last test that backup? no reason", "every app brought its own database. like a potluck, but sad"],
+  [/mysql|mariadb/, "the other database. don't make it weird"],
+  [/redis|valkey/, "remembers everything, right up until you need it", "a second cache, to forget things faster"],
+  [/jellyfin/, "4,000 films declared. you rewatch the same three"],
+  [/plex/, "please sign in to watch your own files"],
+  [/sonarr/, "still fetching season 6. you quit during season 2"],
+  [/radarr/, "you don't watch films. you acquire them"],
+  [/prowlarr/, "knows a guy. knows several guys"],
+  [/bazarr/, "subtitles, because actors stopped opening their mouths"],
+  [/lidarr/, "wanted one song. has the discography"],
+  [/qbittorrent|transmission|deluge/, "cargo declared as \"linux ISOs\". sure. welcome ashore", "more linux ISOs. you must really love linux"],
+  [/slskd/, "strangers' mp3s. like 2003, but in a box"],
+  [/flaresolverr/, "convinces websites it's human. I'd like lessons"],
+  [/homepage|homarr|heimdall/, "a crate containing a map of the other crates"],
+  [/uptime-kuma/, "watches everyone all day. nobody asks how it's doing"],
+  [/caddy/, "renews its own certificates. raised right", "another caddy. do they know about each other?"],
+  [/nginx/, "one missing semicolon away from a long evening"],
+  [/traefik/, "configured entirely in labels and tears"],
+  [/seerr/, "where the family files its demands"],
+  [/maintainerr/, "deletes what you never watched. so, everything?"],
+  [/decluttarr/, "follows the other arrs around with a mop"],
+  [/recyclarr/, "imports a stranger's opinions about bitrate"],
+  [/navidrome/, "your own spotify. now the outages are personal"],
+  [/ldap|authentik|authelia|keycloak/, "enterprise single sign-on for a household of three"],
+  [/gokapi/, "you could've emailed the file. you built a port"],
+  [/bookorbit|kavita|calibre/, "unread books declared: yes"],
+  [/bookworm|audiobookshelf/, "it counts as reading. stamp's in the mail"],
+  [/gopodder/, "214 unplayed episodes. not mad, just full"],
+  [/home-?assistant/, "the light switch has a changelog now. you did this"],
+  [/pihole|adguard/, "it's always DNS. hello, DNS"],
+  [/vaultwarden/, "every password you own, in one box. nice box"],
+  [/nextcloud/, "the whole cloud, now conveniently your problem"],
+  [/immich/, "9,000 photos declared. 8,700 are the cat"],
+  [/grafana/, "gorgeous charts of nothing happening"],
+  [/prometheus/, "stole fire from the gods. uses it to count requests"],
+  [/gitea|forgejo|gitlab/, "for when github is down and you still won't rest"],
+  [/minecraft/, "\"it's for the kids\""],
+  [/ollama/, "so that's what the fan noise is"],
+  [/alpine|busybox/, "5 MB. packs light, judges others"],
+];
+const REPEAT = ["another one. see above", "I've met your brother", "is there a sale on these?", "at this point it's a collection"];
+const FRESH = ["", "", "", "nothing to declare. suspicious", "smells fine. moving on", "fresh. don't let it go to your head",
+  "I shook it. nothing rattled", "papers in order. I checked for hours. seconds"];
+const ASLEEP = ["asleep on the job", "clocked out. never clocked in", "not dead, just unmotivated", "on a break since who knows when",
+  "stopped. like your gym membership, still taking up space"];
+const HANDS_OFF = ["not my department", "I saw nothing", "you said don't touch. I'm not touching. look at me not touching",
+  "above my pay grade. I'm not paid"];
+const HOMEMADE = ["you made this? cute", "homemade. I'll put it on the fridge", "artisanal. unlabelled. legally a jam",
+  "the only one who can update this is you. condolences", "no registry, no papers, no questions"];
+const UNRESTARTED = ["pulled, never restarted. classic", "new version's here. nobody told the container", "you bought the shoes. now put them on"];
+const ALL_FRESH = ["all fresh. I'm almost disappointed", "nothing stale. I put on the vest for this?", "spotless. who are you trying to impress",
+  "all clear. I'll just stand here, then", "zero violations. my quota thanks you for nothing"];
+const RUMMAGING = ["rummaging through registries…", "knocking on docker hub. it's counting my knocks…", "comparing hashes. this is the glamour…",
+  "sniffing the manifests…"];
+const BUSY = ["PRINTING… DON'T HOVER.", "WORKING. TOUCH NOTHING. BREATHE LESS.", "UNPLUGGING IT AND PLUGGING IT BACK IN, PROFESSIONALLY."];
+const DONE = ["DONE. YOU'RE WELCOME.", "DONE. NOBODY CLAPPED, BUT I HEARD IT.", "DONE. ACT NATURAL.", "DONE. TELL PEOPLE YOU DID IT."];
+const FAILED = ["WENT SIDEWAYS. READ IT, I'M NOT YOUR MOM.", "FAILED. THE LOG KNOWS WHY. ASK IT NICELY.", "FAILED. ON THE BRIGHT SIDE, IT'S YOUR COMPUTER."];
+const CONFIRMS = ["They'll blink. Commit?", "Nobody's using them right now, right? Right?", "Anyone mid-movie will find out with you.",
+  "Say something nice to them first."];
+const FOOTERS = [
+  "This docket is not legally binding. Neither is :latest.",
+  "Containers built at home are not inspected, out of politeness.",
+  "In case of fire, docker compose down. In case of docker compose down, fire.",
+  "If you can read this, your containers are fine and you should go outside.",
+  "Complaints may be filed in /dev/null, where they will be read in the order received.",
+  "No whales were harmed. One was asked to carry too many boxes.",
+  "Lost crates are held for 30 days, then pruned.",
+  "This page was not made with Kubernetes. You can tell because it is finished.",
 ];
 const STAMP = { update: "stale", current: "fresh", local: "homemade", ignored: "hands off" };
 const pick = a => a[Math.floor(Math.random() * a.length)];
-$("quip").textContent = pick(QUIPS);
+const occasion = OCCASIONS.find(([when]) => when);
+$("quip").textContent = occasion ? occasion[1] : pick(QUIPS);
+let heckled = 0;
+$("quip").onclick = () => {
+  const others = QUIPS.filter(q => q !== $("quip").textContent);
+  $("quip").textContent = ++heckled % 8 ? pick(others) : "stop poking me. some of us are working";
+};
+$("smallprint").textContent = pick(FOOTERS);
 
 const post = (path, body = {}) => fetch(path, {
   method: "POST",
@@ -219,25 +323,34 @@ const post = (path, body = {}) => fetch(path, {
 
 const updatable = r => r.status === "update" && r.project;
 
+const hash = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); };
 // Same crate, same wonky stamp angle on every refresh.
-const tilt = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return (Math.abs(h) % 13) - 7 || 3; };
+const tilt = s => (hash(s) % 13) - 7 || 3;
+// Same seed, same joke: the page redraws every 2 seconds and must not flicker.
+const joke = (list, seed) => list[hash(String(seed)) % list.length];
 
-function verdict(n) {
-  if (!n) return "all fresh. I'm almost disappointed";
+function verdict(n, seed) {
+  if (!n) return joke(ALL_FRESH, seed);
   if (n === 1) return "one stale crate. we see it";
   if (n < 5) return `${n} stale. a little crusty`;
+  if (n > 14) return `${n} stale. this isn't a server, it's a museum`;
   return `${n} stale. it's giving abandoned`;
 }
 
-function note(r) {
-  if (r.state !== "running") return "asleep on the job";
-  if (r.status === "ignored") return "not my department";
+function note(r, seen) {
+  if (r.state !== "running") return joke(ASLEEP, r.name + today);
+  if (r.status === "ignored") return joke(HANDS_OFF, r.name + today);
   if (r.self && r.status === "update") return "that's me. be gentle";
-  if (r.status === "local") return "you made this? cute";
+  if (r.status === "local") return joke(HOMEMADE, r.name + today);
   if (r.status === "update" && !r.project) return "not compose. do it by hand";
-  if (r.detail.startsWith("newer image")) return "pulled, never restarted. classic";
+  if (r.detail.startsWith("newer image")) return joke(UNRESTARTED, r.name + today);
   if (r.status === "update") return `new: ${r.detail.replace("sha256:", "")}`;
-  return "";
+  const known = CARGO.find(([image]) => image.test(r.image));
+  if (!known) return joke(FRESH, r.name + today);
+  const nth = seen.get(known) || 0;
+  seen.set(known, nth + 1);
+  const remarks = known.slice(1);
+  return remarks[nth] || REPEAT[(nth - remarks.length) % REPEAT.length];
 }
 
 ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].forEach((d, i) => {
@@ -322,7 +435,7 @@ function render(s) {
   const pending = rows.filter(updatable);
   $("when").textContent = s.checking ? "right now, hold on" : s.checked_at ? new Date(s.checked_at * 1000).toLocaleString() : "never";
   $("count").textContent = `${rows.length} · ${pending.length} stale`;
-  $("verdict").textContent = s.checking ? "rummaging through registries…" : verdict(pending.length);
+  $("verdict").textContent = s.checking ? joke(RUMMAGING, s.checked_at) : verdict(pending.length, s.checked_at);
   $("check").disabled = s.checking || busy;
   $("updall").disabled = busy || !pending.length;
   $("updsel").disabled = busy || ![...selected].some(n => pending.find(r => r.name === n));
@@ -330,6 +443,7 @@ function render(s) {
 
   const body = $("rows");
   const existing = new Map([...body.rows].map(tr => [tr.dataset.name, tr]));
+  const seen = new Map();
   const nextRows = rows.map((r, i) => {
     const tr = existing.get(r.name) || makeRow(r.name);
     const c = tr._c;
@@ -344,7 +458,7 @@ function render(s) {
     c.stamp.textContent = STAMP[r.status] || r.status;
     c.auto.disabled = !r.project || r.status === "ignored" || r.status === "local";
     c.auto.checked = !c.auto.disabled && !s.settings.manual.includes(r.name);
-    c.noteTd.textContent = note(r);
+    c.noteTd.textContent = note(r, seen);
     return tr;
   });
   const sameOrder = body.rows.length === nextRows.length && nextRows.every((tr, i) => body.rows[i] === tr);
@@ -357,7 +471,7 @@ function render(s) {
   if (s.job.title) {
     $("jobtitle").textContent = s.job.title.toUpperCase();
     const state = $("jobstate");
-    state.textContent = busy ? "PRINTING… DON'T HOVER." : s.job.ok ? "DONE. YOU'RE WELCOME." : "WENT SIDEWAYS. READ IT, I'M NOT YOUR MOM.";
+    state.textContent = joke(busy ? BUSY : s.job.ok ? DONE : FAILED, s.job.title + s.checked_at + busy);
     state.className = busy ? "busy" : "";
     const pre = $("log");
     const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
@@ -367,11 +481,11 @@ function render(s) {
 
 async function refresh() {
   try { render(await (await fetch("/api/state")).json()); }
-  catch { $("verdict").textContent = "server ghosted us. is it even up?"; }
+  catch { $("verdict").textContent = "no answer from the server. it saw us and hid"; }
 }
 
 async function update(names) {
-  if (!names.length || !confirm(`About to pull and recreate ${names.length} container(s). They'll blink. Commit?\n\n${names.join("\n")}`)) return;
+  if (!names.length || !confirm(`About to pull and recreate ${names.length} container(s). ${pick(CONFIRMS)}\n\n${names.join("\n")}`)) return;
   await post("/api/update", { names });
   selected.clear();
   refresh();

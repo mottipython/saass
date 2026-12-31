@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "1.2.0"
+VERSION = "1.2.5"
 SOCKET = "/var/run/docker.sock"
 PORT = int(os.environ.get("PORT", "8099"))
 CHECK_HOURS = float(os.environ.get("CHECK_HOURS", "6"))
@@ -338,6 +338,8 @@ def finish_upgrade():
     UPGRADE_FILE.unlink()
     ok = result.get("ok", False)
     log(result.get("log", "\n!! the helper never reported back\n"))
+    if ok:
+        log(f"\n== hi, I'm v{VERSION}. the last guy left me his clipboard and a list of your mistakes\n")
     notify(f"upgraded myself, now v{VERSION}" if ok else f"FAILED to upgrade myself, still v{VERSION}")
     return ok
 
