@@ -6,23 +6,30 @@ the compose files stay the source of truth.
 """
 import http.client
 import json
+import math
 import os
 import socket
 import subprocess
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from datetime import time as clock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SOCKET = "/var/run/docker.sock"
 PORT = int(os.environ.get("PORT", "8099"))
 CHECK_HOURS = float(os.environ.get("CHECK_HOURS", "6"))
 IGNORE = {n.strip() for n in os.environ.get("IGNORE", "").split(",") if n.strip()}
 ALLOWED_HOSTS = {h.strip() for h in os.environ.get(
     "ALLOWED_HOSTS", f"localhost:{PORT},127.0.0.1:{PORT}").split(",")}
+NTFY_URL = os.environ.get("NTFY_URL", "")
+SETTINGS_FILE = Path(os.environ.get("DATA_DIR", "/data")) / "settings.json"
+WAIT_SECONDS = "180"
 HERE = Path(__file__).parent
 INDEX = (HERE / "index.html").read_bytes()
 FONTS = {f.name: f.read_bytes() for f in (HERE / "fonts").glob("*.ttf")}
@@ -34,6 +41,76 @@ CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' '
 state = {"containers": [], "checked_at": None, "checking": False}
 job = {"running": False, "title": "", "log": "", "ok": None}
 lock = threading.Lock()
+settings = {
+    "check_hours": CHECK_HOURS,
+    "enabled": False,
+    "days": [0, 1, 2, 3, 4, 5, 6],  # Monday is 0
+    "time": "04:00",
+    "prune": False,
+    "manual": [],  # container names the schedule leaves alone
+}
+# `handled` is the moment up to which scheduled slots are dealt with.
+history = {"handled": 0, "last_run": 0, "last_result": ""}
+
+
+def clean_settings(new):
+    """Merge a partial change into the current settings. Raises ValueError on anything odd."""
+    s = {k: new.get(k, v) for k, v in settings.items()}
+    hours = s["check_hours"]
+    if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 168:
+        raise ValueError("check_hours must be more than 0 and at most 168")
+    if type(s["enabled"]) is not bool or type(s["prune"]) is not bool:
+        raise ValueError("enabled and prune must be true or false")
+    days = s["days"]
+    if not isinstance(days, list) or not days or any(type(d) is not int or not 0 <= d <= 6 for d in days):
+        raise ValueError("pick at least one day")
+    try:
+        s["time"] = datetime.strptime(s["time"], "%H:%M").strftime("%H:%M")
+    except (TypeError, ValueError):
+        raise ValueError("time must be HH:MM") from None
+    if not isinstance(s["manual"], list) or any(not isinstance(n, str) for n in s["manual"]):
+        raise ValueError("manual must be a list of names")
+    s["days"], s["manual"] = sorted(set(days)), sorted(set(s["manual"]))
+    return s
+
+
+def store(new_settings, new_history):
+    """Write to disk first, so memory never claims something a restart would lose."""
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**new_settings, **new_history}))
+    tmp.replace(SETTINGS_FILE)
+    settings.update(new_settings)
+    history.update(new_history)
+
+
+def change_settings(new):
+    with lock:
+        s = clean_settings(new)
+        # A new schedule starts from now: a slot that already passed must not fire at once.
+        moved = any(s[k] != settings[k] for k in ("enabled", "days", "time"))
+        store(s, {**history, "handled": time.time()} if moved else history)
+
+
+def record(**changes):
+    with lock:
+        store(settings, {**history, **changes})
+
+
+def load_settings():
+    if SETTINGS_FILE.exists():
+        saved = json.loads(SETTINGS_FILE.read_text())
+        settings.update(clean_settings(saved))
+        history.update({k: saved.get(k, v) for k, v in history.items()})
+
+
+def slot(now, step):
+    """The scheduled time nearest to `now`: step 1 looks ahead, step -1 looks back."""
+    at = clock.fromisoformat(settings["time"])
+    for i in range(8):
+        t = datetime.combine(now.date() + timedelta(days=i * step), at)
+        if t.weekday() in settings["days"] and (t > now) == (step > 0):
+            return t.timestamp()
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -139,9 +216,10 @@ def run_update(names):
         if not r or r["status"] != "update" or not r["project"]:
             log(f"skip {n}: not an updatable compose container\n")
             continue
-        stacks.setdefault((r["project"], r["workdir"], r["files"], r["env_files"]), []).append(r["service"])
+        stacks.setdefault((r["project"], r["workdir"], r["files"], r["env_files"]), []).append(r)
     ok = True
-    for (project, workdir, files, env_files), services in stacks.items():
+    for (project, workdir, files, env_files), members in stacks.items():
+        services = [r["service"] for r in members]
         log(f"\n== {project}: {', '.join(services)}\n")
         if not Path(workdir).is_dir():
             log(f"!! {workdir} is not mounted into this container\n")
@@ -152,8 +230,10 @@ def run_update(names):
             base += ["-f", f]
         for f in filter(None, env_files.split(",")):
             base += ["--env-file", f]
+        # Wait for health, except when starting stopped containers: one-shot jobs exit by design.
+        wait = ["--wait", "--wait-timeout", WAIT_SECONDS] if all(r["state"] == "running" for r in members) else []
         ok &= (sh(base + ["pull", "-q", "--ignore-buildable", *services], workdir)
-               and sh(base + ["up", "-d", "--no-deps", *services], workdir))
+               and sh(base + ["up", "-d", "--no-deps", *wait, *services], workdir))
     log("\n== double-checking my own work, as one does\n")
     run_check()
     return ok
@@ -161,6 +241,29 @@ def run_update(names):
 
 def run_prune():
     return sh(["docker", "image", "prune", "-f"], "/")
+
+
+def notify(text):
+    if not NTFY_URL.startswith(("http://", "https://")):
+        return
+    try:
+        req = urllib.request.Request(NTFY_URL, data=text.encode(), headers={"Title": "SAASS"})  # noqa: S310
+        urllib.request.urlopen(req, timeout=15).close()  # noqa: S310
+    except Exception as e:
+        log(f"\n!! ntfy: {e}\n")
+
+
+def run_scheduled(names):
+    ok = False
+    try:
+        ok = run_update(names)
+        if settings["prune"]:
+            ok &= run_prune()
+    finally:
+        result = f"{'updated' if ok else 'FAILED, read the log'}: {', '.join(names)}"
+        notify(result)
+        record(last_result=result)
+    return ok
 
 
 def start_job(title, fn, *args):
@@ -182,13 +285,34 @@ def start_job(title, fn, *args):
     return True
 
 
+def tick():
+    now = time.time()
+    due = settings["enabled"] and history["handled"] < slot(datetime.fromtimestamp(now), -1)
+    if not due and now - (state["checked_at"] or 0) < settings["check_hours"] * 3600:
+        return
+    if due and job["running"]:
+        return
+    run_check()
+    rows = state["containers"]
+    # Offline (just booted or woken up) every image looks local: leave the slot open and retry.
+    if not due or (state["checked_at"] or 0) < now or not any(r["status"] in ("current", "update") for r in rows):
+        return
+    # Stopped containers stay stopped: `up` would start them.
+    names = [r["name"] for r in rows if r["status"] == "update" and r["project"]
+             and r["state"] == "running" and r["name"] not in settings["manual"]]
+    if not names:
+        record(handled=now, last_run=now, last_result="nothing to update")
+    elif start_job(f"Scheduled: dragging {len(names)} container(s) into the present", run_scheduled, names):
+        record(handled=now, last_run=now)
+
+
 def scheduler():
     while True:
         try:
-            run_check()
+            tick()
         except Exception as e:
-            print("check failed:", e, flush=True)
-        time.sleep(CHECK_HOURS * 3600)
+            print("scheduled work failed:", e, flush=True)
+        time.sleep(60)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -220,7 +344,9 @@ class Handler(BaseHTTPRequestHandler):
         if name in FONTS:
             return self.send(200, FONTS[name], "font/ttf")
         if self.path == "/api/state":
-            return self.send(200, {**state, "job": job, "ignore": sorted(IGNORE), "version": VERSION})
+            return self.send(200, {
+                **state, "job": job, "ignore": sorted(IGNORE), "version": VERSION, "settings": settings, **history,
+                "next_run": slot(datetime.now(), 1) if settings["enabled"] else None})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -241,6 +367,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/check":
             threading.Thread(target=run_check, daemon=True).start()
             return self.send(202, {"started": True})
+        if self.path == "/api/settings":
+            try:
+                change_settings(body)
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            except OSError as e:
+                return self.send(507, {"error": f"could not save: {e}"})
+            return self.send(200, settings)
         if self.path == "/api/update":
             names = body.get("names")
             if not isinstance(names, list):
@@ -255,6 +389,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    load_settings()
     threading.Thread(target=scheduler, daemon=True).start()
     print(f"saass {VERSION} on :{PORT}, ignoring {sorted(IGNORE)}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

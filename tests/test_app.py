@@ -4,13 +4,18 @@ import json
 import os
 import random
 import sys
+import tempfile
 import threading
 import unittest
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
+
+app.SETTINGS_FILE = Path(tempfile.mkdtemp()) / "settings.json"
 
 HOST = f"localhost:{app.PORT}"
 
@@ -210,7 +215,8 @@ class HttpTests(unittest.TestCase):
         seed = int(os.environ.get("FUZZ_SEED", random.randrange(1 << 30)))
         rounds = int(os.environ.get("FUZZ_ROUNDS", "300"))
         rng = random.Random(seed)
-        paths = ["/", "/api/state", "/api/check", "/api/update", "/api/prune", "/fonts/x.ttf", "/%00", "/api/update?x=1"]
+        paths = ["/", "/api/state", "/api/check", "/api/update", "/api/prune", "/api/settings",
+                 "/fonts/x.ttf", "/%00", "/api/update?x=1"]
         printable = "".join(chr(c) for c in range(32, 127))
 
         def junk(n):
@@ -226,6 +232,8 @@ class HttpTests(unittest.TestCase):
                 headers["Origin"] = rng.choice([f"http://{HOST}", junk(30)])
             body = rng.choice([
                 b"", b"{", b"[]", b"null", b'{"names": 5}', b'{"names": [1, {}, "x"]}',
+                json.dumps({rng.choice(list(app.settings)): rng.choice(
+                    [None, True, -1, 5, 1e400, "", "99:99", "03:00", [], [9], [1, 1], [{}], {}, junk(9)])}).encode(),
                 json.dumps({"names": [junk(20) for _ in range(rng.randrange(5))]}).encode(),
                 bytes(rng.randrange(256) for _ in range(rng.randrange(200))),
             ])
@@ -236,6 +244,93 @@ class HttpTests(unittest.TestCase):
                 self.fail(f"{e!r}: {case}")
             self.assertLess(code, 500, case)
         self.assertEqual(self.request("GET", "/api/state", {"Host": HOST}), 200)
+
+
+class ScheduleTests(unittest.TestCase):
+    MONDAY_NOON = datetime(2026, 1, 5, 12, 0)
+
+    def setUp(self):
+        self.jobs = []
+        self.rows = [self.row("web")]
+
+        def check():
+            app.state.update(containers=self.rows, checked_at=app.time.time())
+
+        def start(title, fn, *args):
+            self.jobs.append(args)
+            return True
+
+        for p in (
+            mock.patch.dict(app.settings, enabled=True, days=[0], time="04:00", manual=[], prune=False, check_hours=6),
+            mock.patch.dict(app.history, handled=0, last_run=0, last_result=""),
+            mock.patch.dict(app.state, containers=[], checked_at=None),
+            mock.patch.dict(app.job, running=False),
+            mock.patch.object(app, "run_check", check),
+            mock.patch.object(app, "start_job", start),
+            mock.patch.object(app.time, "time", lambda: self.MONDAY_NOON.timestamp()),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def row(name, status="update", state="running", project="stack"):
+        return {"name": name, "status": status, "state": state, "project": project}
+
+    def test_slots(self):
+        self.assertEqual(app.slot(self.MONDAY_NOON, -1), datetime(2026, 1, 5, 4).timestamp())
+        self.assertEqual(app.slot(self.MONDAY_NOON, 1), datetime(2026, 1, 12, 4).timestamp())
+
+    def test_due_runs_once(self):
+        app.tick()
+        app.tick()
+        self.assertEqual(self.jobs, [(["web"],)])
+
+    def test_disabled_only_checks(self):
+        app.settings["enabled"] = False
+        app.tick()
+        self.assertEqual(self.jobs, [])
+        self.assertIsNotNone(app.state["checked_at"])
+
+    def test_skips_manual_stopped_and_non_compose(self):
+        app.settings["manual"] = ["db"]
+        self.rows += [self.row("db"), self.row("off", state="exited"), self.row("loose", project=""),
+                      self.row("ok", status="current")]
+        app.tick()
+        self.assertEqual(self.jobs, [(["web"],)])
+
+    def test_offline_keeps_slot_open(self):
+        self.rows = [self.row("web", status="local")]
+        app.tick()
+        self.assertEqual((self.jobs, app.history["handled"]), ([], 0))
+
+    def test_busy_waits(self):
+        app.job["running"] = True
+        app.tick()
+        self.assertEqual((self.jobs, app.history["handled"]), ([], 0))
+
+    def test_new_schedule_does_not_fire_for_past_slot(self):
+        app.change_settings({"time": "05:00"})
+        app.tick()
+        self.assertEqual((self.jobs, app.history["last_run"]), ([], 0))
+
+    def test_settings_survive_restart(self):
+        app.change_settings({"days": [6, 2], "manual": ["db"]})
+        app.settings.update(days=[0], manual=[])
+        app.load_settings()
+        self.assertEqual((app.settings["days"], app.settings["manual"]), ([2, 6], ["db"]))
+
+    def test_bad_settings_refused(self):
+        for bad in ({"days": []}, {"days": [7]}, {"days": [True]}, {"time": "25:00"}, {"time": None}, {"enabled": 1},
+                    {"check_hours": 0}, {"check_hours": float("nan")}, {"check_hours": "6"}, {"manual": [1]}):
+            with self.assertRaises(ValueError, msg=bad):
+                app.change_settings(bad)
+
+    def test_failure_is_recorded_and_reported(self):
+        with mock.patch.object(app, "run_update", side_effect=RuntimeError), mock.patch.object(app, "notify") as notify:
+            with self.assertRaises(RuntimeError):
+                app.run_scheduled(["web"])
+        self.assertIn("FAILED", app.history["last_result"])
+        notify.assert_called_once()
 
 
 if __name__ == "__main__":

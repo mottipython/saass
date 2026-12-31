@@ -21,6 +21,12 @@ image and, when you tell it to, updates them. It is a little rude about it.
   `docker compose up -d --no-deps` for those services only, in each project's
   own directory, with its own compose files and `.env`. The log prints on the
   receipt.
+- **Standing orders** updates on a schedule: pick the days and the time, and
+  untick **Auto** on any container you would rather do by hand. Off until you
+  turn it on. Stopped containers stay stopped. If the machine was off or
+  offline at the set time, the update runs once it is back.
+- After an update it waits up to 3 minutes for the containers to be running
+  and healthy, and reports a failure if they aren't. It does not roll back.
 - **Take out the trash** runs `docker image prune -f`.
 - Containers built locally are shown but not touched. Containers that weren't
   started by compose are flagged for you to update by hand. Anything in
@@ -53,7 +59,10 @@ override.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CHECK_HOURS` | `6` | How often to check registries in the background |
+| `CHECK_HOURS` | `6` | How often to check registries, until you save another value on the page |
+| `TZ` | UTC | Time zone of the update schedule |
+| `NTFY_URL` | (empty) | [ntfy](https://ntfy.sh) topic URL told about each scheduled update and failure |
+| `DATA_DIR` | `/data` | Where the schedule is saved. Keep it on a volume |
 | `IGNORE` | (empty) | Comma-separated container names never touched |
 | `PORT` | `8099` | Port inside the container |
 | `ALLOWED_HOSTS` | `localhost:8099,127.0.0.1:8099` | `Host` headers the page answers to. Add yours if you put it behind a proxy |
