@@ -40,7 +40,7 @@ CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' '
 
 state = {"containers": [], "checked_at": None, "checking": False}
 job = {"running": False, "title": "", "log": "", "ok": None}
-lock = threading.Lock()
+lock = threading.RLock()
 settings = {
     "check_hours": CHECK_HOURS,
     "enabled": False,
@@ -94,23 +94,41 @@ def change_settings(new):
 
 def record(**changes):
     with lock:
-        store(settings, {**history, **changes})
+        new_history = {**history, **changes}
+        try:
+            store(settings, new_history)
+        except OSError as e:
+            print("could not save history:", e, flush=True)
+            history.update(new_history)
 
 
 def load_settings():
-    if SETTINGS_FILE.exists():
+    if not SETTINGS_FILE.exists():
+        return
+    try:
         saved = json.loads(SETTINGS_FILE.read_text())
+        if not isinstance(saved, dict):
+            raise ValueError("settings file must be a JSON object")
         settings.update(clean_settings(saved))
-        history.update({k: saved.get(k, v) for k, v in history.items()})
+        for k in ("handled", "last_run"):
+            v = saved.get(k)
+            if type(v) in (int, float) and math.isfinite(v):
+                history[k] = v
+        if isinstance(saved.get("last_result"), str):
+            history["last_result"] = saved["last_result"]
+    except (OSError, ValueError, TypeError) as e:
+        print("ignoring corrupt settings:", e, flush=True)
 
 
 def slot(now, step):
     """The scheduled time nearest to `now`: step 1 looks ahead, step -1 looks back."""
     at = clock.fromisoformat(settings["time"])
+    now_ts = now.timestamp()
     for i in range(8):
         t = datetime.combine(now.date() + timedelta(days=i * step), at)
-        if t.weekday() in settings["days"] and (t > now) == (step > 0):
-            return t.timestamp()
+        ts = t.timestamp()
+        if t.weekday() in settings["days"] and (ts > now_ts) == (step > 0):
+            return ts
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -297,13 +315,16 @@ def tick():
     # Offline (just booted or woken up) every image looks local: leave the slot open and retry.
     if not due or (state["checked_at"] or 0) < now or not any(r["status"] in ("current", "update") for r in rows):
         return
-    # Stopped containers stay stopped: `up` would start them.
-    names = [r["name"] for r in rows if r["status"] == "update" and r["project"]
-             and r["state"] == "running" and r["name"] not in settings["manual"]]
-    if not names:
-        record(handled=now, last_run=now, last_result="nothing to update")
-    elif start_job(f"Scheduled: dragging {len(names)} container(s) into the present", run_scheduled, names):
-        record(handled=now, last_run=now)
+    with lock:
+        if not (settings["enabled"] and history["handled"] < slot(datetime.fromtimestamp(now), -1)):
+            return
+        # Stopped containers stay stopped: `up` would start them.
+        names = [r["name"] for r in rows if r["status"] == "update" and r["project"]
+                 and r["state"] == "running" and r["name"] not in settings["manual"]]
+        if not names:
+            record(handled=now, last_run=now, last_result="nothing to update")
+        elif start_job(f"Scheduled: dragging {len(names)} container(s) into the present", run_scheduled, names):
+            record(handled=now, last_run=now, last_result="")
 
 
 def scheduler():
@@ -340,6 +361,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {"error": "host not allowed"})
         if self.path == "/":
             return self.send(200, INDEX, "text/html; charset=utf-8")
+        if self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         name = self.path.removeprefix("/fonts/")
         if name in FONTS:
             return self.send(200, FONTS[name], "font/ttf")
@@ -353,7 +378,8 @@ class Handler(BaseHTTPRequestHandler):
         # Custom header + same-origin check blocks cross-site form posts (CSRF).
         origin = self.headers.get("Origin", "")
         if (not self.host_ok() or self.headers.get("X-Requested-With") != "saass"
-                or (origin and origin.split("://", 1)[-1] not in ALLOWED_HOSTS)):
+                or (origin and (not origin.startswith(("http://", "https://"))
+                                or origin.split("://", 1)[-1] not in ALLOWED_HOSTS))):
             return self.send(403, {"error": "forbidden"})
         try:
             length = int(self.headers.get("Content-Length") or 0)

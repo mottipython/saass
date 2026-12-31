@@ -55,12 +55,13 @@
   .orders label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
   .orders input:not([type=checkbox]) { font: 700 14px "Typer", monospace; color: var(--pen); background: transparent; border: 0; border-bottom: 1.5px solid var(--ink); padding: 2px; }
   .orders input[type=number] { width: 58px; }
-  #days { display: flex; gap: 10px; }
+  #days { display: flex; flex-wrap: wrap; gap: 10px; }
   #orderstate { flex-basis: 100%; font-size: 13px; }
 
   .desk { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 32px; padding: 18px 40px 40px; align-items: start; }
 
   .sheet { background: var(--sheet); position: relative; padding: 18px 18px 26px 62px; box-shadow: 0 1px 0 rgba(0,0,0,.08), 0 14px 30px -18px rgba(34,30,25,.55); }
+  .table-wrap { overflow-x: auto; }
   .sheet::before { content: ""; position: absolute; left: 44px; top: 0; bottom: 0; border-left: 2px solid var(--margin); opacity: .7; }
   .sheet::after { content: ""; position: absolute; left: 14px; top: 60px; width: 15px; height: 15px; border-radius: 50%; background: var(--paper);
     box-shadow: inset 0 1px 2px rgba(0,0,0,.35), 0 260px 0 var(--paper), 0 520px 0 var(--paper); }
@@ -110,9 +111,14 @@
     .fields { grid-template-columns: auto 1fr; }
     nav, footer { padding-left: 20px; padding-right: 20px; }
     .orders { margin-left: 20px; margin-right: 20px; }
-    .desk { grid-template-columns: 1fr; padding: 14px 20px 30px; }
+    .desk { grid-template-columns: minmax(0, 1fr); padding: 14px 20px 30px; }
+    .sheet { padding: 14px 12px 22px 46px; }
+    .sheet::before { left: 34px; }
+    .sheet::after { left: 10px; }
+    th, td { padding: 6px 5px; }
+    td.note { width: auto; }
     .receipt { position: static; transform: none; }
-    td.cargo { display: none; }
+    th.cargo, td.cargo { display: none; }
   }
 </style>
 </head>
@@ -164,10 +170,12 @@
   <section class="sheet">
     <h2>Inspection docket</h2>
     <div class="sub">Tick a box to condemn a crate to an update. Stale ones first, obviously. Untick <b>Auto</b> and the schedule leaves that crate to you.</div>
-    <table>
-      <thead><tr><th>№</th><th><input type="checkbox" id="all" title="all stale crates"></th><th>Container</th><th>Stack</th><th>Cargo</th><th>Inspection</th><th>Auto</th><th>Notes</th></tr></thead>
-      <tbody id="rows"></tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>№</th><th><input type="checkbox" id="all" title="all stale crates"></th><th>Container</th><th>Stack</th><th class="cargo">Cargo</th><th>Inspection</th><th>Auto</th><th>Notes</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
   </section>
 
   <aside class="receipt">
@@ -249,11 +257,21 @@ function fillOrders(o) {
 }
 
 let orderError = "";
-async function saveOrders(change) {
+let orderErrorAuto = false;
+let savingAuto = 0;
+let autoQueue = Promise.resolve();
+async function saveOrders(change, isAuto = false) {
   try {
     const res = await post("/api/settings", change);
-    orderError = res.ok ? "" : `Not saved: ${(await res.json()).error}`;
-  } catch { orderError = "Not saved: server ghosted us."; }
+    if (res.ok) {
+      if (!isAuto || orderErrorAuto) { orderError = ""; orderErrorAuto = false; }
+    } else {
+      let msg = res.statusText;
+      try { msg = (await res.json()).error || msg; } catch {}
+      orderError = `Not saved: ${msg}`;
+      orderErrorAuto = isAuto;
+    }
+  } catch { orderError = "Not saved: server ghosted us."; orderErrorAuto = isAuto; }
   await refresh();
   return !orderError;
 }
@@ -264,15 +282,36 @@ function orderState(s) {
   return s.last_result ? `${next} Last one (${new Date(s.last_run * 1000).toLocaleString()}): ${s.last_result}` : next;
 }
 
-function cell(tr, text, cls) {
-  const td = tr.insertCell();
-  td.textContent = text;
-  if (cls) td.className = cls;
-  return td;
+function makeRow(name) {
+  const tr = document.createElement("tr");
+  tr.dataset.name = name;
+  const no = tr.insertCell(); no.className = "no";
+  const sel = tr.insertCell().appendChild(document.createElement("input"));
+  sel.type = "checkbox";
+  sel.onchange = () => { sel.checked ? selected.add(name) : selected.delete(name); render(last); };
+  const cname = tr.insertCell(); cname.className = "name"; cname.textContent = name;
+  const stack = tr.insertCell();
+  const cargo = tr.insertCell(); cargo.className = "cargo";
+  const stamp = tr.insertCell().appendChild(document.createElement("span"));
+  const auto = tr.insertCell().appendChild(document.createElement("input"));
+  auto.type = "checkbox";
+  auto.title = `update ${name} on the schedule`;
+  auto.onchange = () => {
+    const manual = new Set(last.settings.manual);
+    auto.checked ? manual.delete(name) : manual.add(name);
+    last.settings.manual = [...manual];
+    savingAuto++;
+    autoQueue = autoQueue.then(() => saveOrders({ manual: last.settings.manual }, true))
+                         .finally(() => { savingAuto--; });
+  };
+  const noteTd = tr.insertCell(); noteTd.className = "note scrawl";
+  tr._c = { no, sel, stack, cargo, stamp, auto, noteTd };
+  return tr;
 }
 
 function render(s) {
   if (!last) fillOrders(s.settings);
+  if (savingAuto > 0 && last) s = { ...s, settings: { ...s.settings, manual: last.settings.manual } };
   last = s;
   $("orderstate").textContent = orderState(s);
   $("version").textContent = `SAASS v${s.version}`;
@@ -288,36 +327,30 @@ function render(s) {
   $("prune").disabled = busy;
 
   const body = $("rows");
-  body.replaceChildren();
-  rows.forEach((r, i) => {
-    const tr = body.insertRow();
-    if (r.state !== "running") tr.className = "asleep";
-    cell(tr, String(i + 1).padStart(3, "0"), "no");
-    const box = tr.insertCell().appendChild(document.createElement("input"));
-    box.type = "checkbox";
-    box.disabled = !updatable(r);
-    box.checked = selected.has(r.name);
-    box.onchange = () => { box.checked ? selected.add(r.name) : selected.delete(r.name); render(last); };
-    cell(tr, r.name, "name");
-    cell(tr, r.project || "—");
-    cell(tr, r.image, "cargo");
-    const stamp = tr.insertCell().appendChild(document.createElement("span"));
-    stamp.className = `stamp ${r.status}`;
-    stamp.style.transform = `rotate(${tilt(r.name)}deg)`;
-    stamp.textContent = STAMP[r.status] || r.status;
-    const auto = tr.insertCell().appendChild(document.createElement("input"));
-    auto.type = "checkbox";
-    auto.title = `update ${r.name} on the schedule`;
-    auto.disabled = !r.project || r.status === "ignored" || r.status === "local";
-    auto.checked = !auto.disabled && !s.settings.manual.includes(r.name);
-    auto.onchange = () => {
-      const manual = last.settings.manual.filter(n => n !== r.name);
-      if (!auto.checked) manual.push(r.name);
-      last.settings.manual = manual;
-      saveOrders({ manual });
-    };
-    cell(tr, note(r), "note scrawl");
+  const existing = new Map([...body.rows].map(tr => [tr.dataset.name, tr]));
+  const nextRows = rows.map((r, i) => {
+    const tr = existing.get(r.name) || makeRow(r.name);
+    const c = tr._c;
+    tr.className = r.state !== "running" ? "asleep" : "";
+    c.no.textContent = String(i + 1).padStart(3, "0");
+    c.sel.disabled = !updatable(r);
+    c.sel.checked = selected.has(r.name);
+    c.stack.textContent = r.project || "—";
+    c.cargo.textContent = r.image;
+    c.stamp.className = `stamp ${r.status}`;
+    c.stamp.style.transform = `rotate(${tilt(r.name)}deg)`;
+    c.stamp.textContent = STAMP[r.status] || r.status;
+    c.auto.disabled = !r.project || r.status === "ignored" || r.status === "local";
+    c.auto.checked = !c.auto.disabled && !s.settings.manual.includes(r.name);
+    c.noteTd.textContent = note(r);
+    return tr;
   });
+  const sameOrder = body.rows.length === nextRows.length && nextRows.every((tr, i) => body.rows[i] === tr);
+  if (!sameOrder) {
+    const active = document.activeElement;
+    body.replaceChildren(...nextRows);
+    if (active && body.contains(active)) active.focus({ preventScroll: true });
+  }
 
   if (s.job.title) {
     $("jobtitle").textContent = s.job.title.toUpperCase();

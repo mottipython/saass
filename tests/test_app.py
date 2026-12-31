@@ -6,6 +6,7 @@ import random
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime
 from http.server import ThreadingHTTPServer
@@ -175,6 +176,7 @@ class HttpTests(unittest.TestCase):
 
     def test_page_and_state(self):
         self.assertEqual(self.request("GET", "/", {"Host": HOST}), 200)
+        self.assertEqual(self.request("GET", "/favicon.ico", {"Host": HOST}), 204)
         self.assertEqual(self.request("GET", "/api/state", {"Host": HOST}), 200)
         self.assertEqual(self.request("GET", "/fonts/ReenieBeanie.ttf", {"Host": HOST}), 200)
 
@@ -187,6 +189,8 @@ class HttpTests(unittest.TestCase):
     def test_post_cross_origin_refused(self):
         h = {"Host": HOST, "X-Requested-With": "saass", "Origin": "http://evil.example"}
         self.assertEqual(self.request("POST", "/api/check", h), 403)
+        h_ftp = {"Host": HOST, "X-Requested-With": "saass", "Origin": f"ftp://{HOST}"}
+        self.assertEqual(self.request("POST", "/api/settings", h_ftp, "{}"), 403)
 
     def test_post_same_origin_ok(self):
         h = {"Host": HOST, "X-Requested-With": "saass", "Origin": f"http://{HOST}"}
@@ -331,6 +335,90 @@ class ScheduleTests(unittest.TestCase):
                 app.run_scheduled(["web"])
         self.assertIn("FAILED", app.history["last_result"])
         notify.assert_called_once()
+
+    def test_midnight_and_busy_then_runs(self):
+        app.settings.update(days=[0], time="00:00")
+        sun_late = datetime(2026, 1, 4, 23, 59)
+        self.assertEqual(app.slot(sun_late, 1), datetime(2026, 1, 5, 0, 0).timestamp())
+        self.assertEqual(app.slot(sun_late, -1), datetime(2025, 12, 29, 0, 0).timestamp())
+
+        app.job["running"] = True
+        app.tick()
+        self.assertEqual(self.jobs, [])
+        app.job["running"] = False
+        app.tick()
+        self.assertEqual(self.jobs, [(["web"],)])
+
+    def test_dst_spring_forward_fires_once(self):
+        old_tz = os.environ.get("TZ")
+        self.addCleanup(lambda: (os.environ.__setitem__("TZ", old_tz) if old_tz is not None
+                                 else os.environ.pop("TZ", None), time.tzset()))
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        app.settings.update(days=[0, 1, 2, 3, 4, 5, 6], time="02:30")
+        app.history["handled"] = datetime(2026, 3, 7, 2, 35).timestamp()
+        for dt in (datetime(2026, 3, 8, 1, 50), datetime(2026, 3, 8, 3, 15), datetime(2026, 3, 8, 3, 35)):
+            with mock.patch.object(app.time, "time", return_value=dt.timestamp()):
+                app.tick()
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_dst_fall_back_fold1_slot(self):
+        old_tz = os.environ.get("TZ")
+        self.addCleanup(lambda: (os.environ.__setitem__("TZ", old_tz) if old_tz is not None
+                                 else os.environ.pop("TZ", None), time.tzset()))
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        app.settings.update(days=[6], time="01:30")
+        now_dt = datetime(2026, 11, 1, 1, 15, fold=1)
+        edt_slot = datetime(2026, 11, 1, 1, 30, fold=0).timestamp()
+        self.assertEqual(app.slot(now_dt, -1), edt_slot)
+        self.assertEqual(app.slot(now_dt, 1), datetime(2026, 11, 8, 1, 30).timestamp())
+
+    def test_corrupt_settings_and_history_ignored(self):
+        for raw in ("", "{broken", "[]", json.dumps({"time": "99:99"}),
+                    json.dumps({"enabled": True, "days": [0], "time": "04:00", "handled": "bad"})):
+            app.SETTINGS_FILE.write_text(raw)
+            app.settings.update(enabled=False, days=[0, 1, 2, 3, 4, 5, 6], time="04:00")
+            app.history.update(handled=0, last_run=0, last_result="")
+            app.load_settings()
+            self.assertIsInstance(app.history["handled"], (int, float))
+            _ = app.history["handled"] < 1.0
+
+    def test_tick_respects_disable_during_check(self):
+        now = self.MONDAY_NOON.timestamp()
+
+        def disable_mid_check():
+            with mock.patch.object(app.time, "time", return_value=now + 5):
+                app.change_settings({"enabled": False})
+            app.state.update(containers=self.rows, checked_at=now + 6)
+
+        with mock.patch.object(app, "run_check", disable_mid_check):
+            app.tick()
+        self.assertEqual(self.jobs, [])
+        self.assertGreater(app.history["handled"], now)
+
+    def test_read_only_data_does_not_loop_tick(self):
+        with mock.patch.object(app, "store", side_effect=PermissionError("ro")):
+            app.tick()
+            app.tick()
+        self.assertEqual(len(self.jobs), 1)
+        self.assertGreater(app.history["handled"], 0)
+        with mock.patch.object(app, "store", side_effect=PermissionError("ro")):
+            with self.assertRaises(PermissionError):
+                app.change_settings({"enabled": False})
+
+    def test_prune_and_unreachable_ntfy_mocked(self):
+        app.settings["prune"] = True
+        with mock.patch.object(app, "run_update", return_value=True), \
+             mock.patch.object(app, "run_prune", return_value=True) as prune, \
+             mock.patch.object(app, "NTFY_URL", "http://127.0.0.1:1/unreachable"), \
+             mock.patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
+            app.job["log"] = ""
+            ok = app.run_scheduled(["web"])
+        self.assertTrue(ok)
+        prune.assert_called_once()
+        self.assertIn("ntfy:", app.job["log"])
+        self.assertEqual(app.history["last_result"], "updated: web")
 
 
 if __name__ == "__main__":
