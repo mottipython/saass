@@ -5,6 +5,10 @@
   local image's `RepoDigests`, plus container image ID vs tag image ID).
   Updates shell out to `docker compose` per project, grouped by
   (project, working_dir, config_files) labels.
+- Schedule: `tick()` runs every minute and does the periodic check or, when a
+  slot has passed since `handled`, a check plus `run_scheduled()`. Settings
+  and the last result live in `/data/settings.json`. A slot stays open while
+  no registry answers, so a machine that boots offline catches up.
 - `index.html`: the whole UI, no build step. Fonts are bundled in `fonts/` and
   served by `app.py` from an in-memory allow-list.
 - `tests/test_app.py`: fake Engine API, HTTP guard tests, and the fuzz test

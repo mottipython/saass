@@ -6,7 +6,9 @@ services:
     security_opt:
       - label=disable   # SELinux hosts (Fedora and friends)
     environment:
-      TZ: Europe/London
+      TZ: Europe/London   # the update schedule uses this time zone
+      # Report scheduled updates to an ntfy topic (optional).
+      # NTFY_URL: https://ntfy.example/my-topic
       # Container names never touched. SAASS always skips itself.
       IGNORE: some-vm,another-container
     volumes:

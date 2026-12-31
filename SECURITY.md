@@ -24,6 +24,8 @@ that power behind the page and the page off the network:
 - Update requests carry container names only; they are matched against the
   containers SAASS discovered, and commands are run as argument lists, never
   through a shell.
+- Schedule settings are validated field by field before they are saved. The
+  notification URL comes from the environment only, never from the page.
 - Request bodies are capped at 64 KiB and must be a JSON object.
 - Compose project directories are mounted read-only.
 

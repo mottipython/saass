@@ -50,6 +50,14 @@
   button.loud { --c: var(--red); color: var(--sheet); }
   button:disabled { opacity: .38; cursor: not-allowed; filter: grayscale(1); }
 
+  .orders { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin: 14px 40px 0; padding: 12px 16px; border: 2px solid var(--ink); }
+  .orders h2 { font: 800 20px "Shoulders"; letter-spacing: .08em; text-transform: uppercase; margin: 0; }
+  .orders label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+  .orders input:not([type=checkbox]) { font: 700 14px "Typer", monospace; color: var(--pen); background: transparent; border: 0; border-bottom: 1.5px solid var(--ink); padding: 2px; }
+  .orders input[type=number] { width: 58px; }
+  #days { display: flex; gap: 10px; }
+  #orderstate { flex-basis: 100%; font-size: 13px; }
+
   .desk { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 32px; padding: 18px 40px 40px; align-items: start; }
 
   .sheet { background: var(--sheet); position: relative; padding: 18px 18px 26px 62px; box-shadow: 0 1px 0 rgba(0,0,0,.08), 0 14px 30px -18px rgba(34,30,25,.55); }
@@ -101,6 +109,7 @@
     h1 { font-size: 84px; }
     .fields { grid-template-columns: auto 1fr; }
     nav, footer { padding-left: 20px; padding-right: 20px; }
+    .orders { margin-left: 20px; margin-right: 20px; }
     .desk { grid-template-columns: 1fr; padding: 14px 20px 30px; }
     .receipt { position: static; transform: none; }
     td.cargo { display: none; }
@@ -140,12 +149,23 @@
   <button id="prune">Take out the trash</button>
 </nav>
 
+<form class="orders" id="orders">
+  <h2>Standing orders</h2>
+  <label>Snoop every <input type="number" id="hours" min="0.25" max="168" step="any" required> hours</label>
+  <label><input type="checkbox" id="enabled"> Update on a schedule</label>
+  <span id="days"></span>
+  <label>at <input type="time" id="time" required></label>
+  <label><input type="checkbox" id="pruneafter"> then take out the trash</label>
+  <button>Make it so</button>
+  <div id="orderstate" role="status"></div>
+</form>
+
 <main class="desk">
   <section class="sheet">
     <h2>Inspection docket</h2>
-    <div class="sub">Tick a box to condemn a crate to an update. Stale ones first, obviously.</div>
+    <div class="sub">Tick a box to condemn a crate to an update. Stale ones first, obviously. Untick <b>Auto</b> and the schedule leaves that crate to you.</div>
     <table>
-      <thead><tr><th>№</th><th><input type="checkbox" id="all" title="all stale crates"></th><th>Container</th><th>Stack</th><th>Cargo</th><th>Inspection</th><th>Notes</th></tr></thead>
+      <thead><tr><th>№</th><th><input type="checkbox" id="all" title="all stale crates"></th><th>Container</th><th>Stack</th><th>Cargo</th><th>Inspection</th><th>Auto</th><th>Notes</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
@@ -211,6 +231,39 @@ function note(r) {
   return "";
 }
 
+["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].forEach((d, i) => {
+  const label = $("days").appendChild(document.createElement("label"));
+  const box = label.appendChild(document.createElement("input"));
+  box.type = "checkbox";
+  box.value = i;
+  label.append(d);
+});
+const dayBoxes = [...$("days").querySelectorAll("input")];
+
+function fillOrders(o) {
+  $("hours").value = o.check_hours;
+  $("enabled").checked = o.enabled;
+  $("time").value = o.time;
+  $("pruneafter").checked = o.prune;
+  for (const b of dayBoxes) b.checked = o.days.includes(+b.value);
+}
+
+let orderError = "";
+async function saveOrders(change) {
+  try {
+    const res = await post("/api/settings", change);
+    orderError = res.ok ? "" : `Not saved: ${(await res.json()).error}`;
+  } catch { orderError = "Not saved: server ghosted us."; }
+  await refresh();
+  return !orderError;
+}
+
+function orderState(s) {
+  if (orderError) return orderError;
+  const next = s.next_run ? `Next raid: ${new Date(s.next_run * 1000).toLocaleString()}.` : "No raids planned. You do the updating.";
+  return s.last_result ? `${next} Last one (${new Date(s.last_run * 1000).toLocaleString()}): ${s.last_result}` : next;
+}
+
 function cell(tr, text, cls) {
   const td = tr.insertCell();
   td.textContent = text;
@@ -219,7 +272,9 @@ function cell(tr, text, cls) {
 }
 
 function render(s) {
+  if (!last) fillOrders(s.settings);
   last = s;
+  $("orderstate").textContent = orderState(s);
   $("version").textContent = `SAASS v${s.version}`;
   const busy = s.job.running;
   const rows = s.containers;
@@ -250,6 +305,17 @@ function render(s) {
     stamp.className = `stamp ${r.status}`;
     stamp.style.transform = `rotate(${tilt(r.name)}deg)`;
     stamp.textContent = STAMP[r.status] || r.status;
+    const auto = tr.insertCell().appendChild(document.createElement("input"));
+    auto.type = "checkbox";
+    auto.title = `update ${r.name} on the schedule`;
+    auto.disabled = !r.project || r.status === "ignored" || r.status === "local";
+    auto.checked = !auto.disabled && !s.settings.manual.includes(r.name);
+    auto.onchange = () => {
+      const manual = last.settings.manual.filter(n => n !== r.name);
+      if (!auto.checked) manual.push(r.name);
+      last.settings.manual = manual;
+      saveOrders({ manual });
+    };
     cell(tr, note(r), "note scrawl");
   });
 
@@ -279,6 +345,13 @@ async function update(names) {
 $("check").onclick = async () => { await post("/api/check"); setTimeout(refresh, 300); };
 $("updall").onclick = () => update(last.containers.filter(updatable).map(r => r.name));
 $("updsel").onclick = () => update([...selected]);
+$("orders").onsubmit = async e => {
+  e.preventDefault();
+  if (await saveOrders({
+    check_hours: +$("hours").value, enabled: $("enabled").checked, time: $("time").value,
+    prune: $("pruneafter").checked, days: dayBoxes.filter(b => b.checked).map(b => +b.value),
+  })) fillOrders(last.settings);
+};
 $("prune").onclick = async () => { await post("/api/prune"); refresh(); };
 $("all").onchange = e => {
   for (const r of last.containers.filter(updatable)) e.target.checked ? selected.add(r.name) : selected.delete(r.name);
